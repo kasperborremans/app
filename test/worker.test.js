@@ -262,6 +262,30 @@ test('Myfxbook: sessie hergebruiken, verlopen sessie opnieuw aanmelden, equity g
   assert.equal(conns[0].error, undefined);
 });
 
+test('Myfxbook: demo-account dat als funded is aangeduid krijgt wel transacties', async () => {
+  const env = makeEnv({ MYFXBOOK_EMAIL: 'ik@example.com', MYFXBOOK_PASSWORD: 'mfx-ww' });
+  const cookie = await login(env);
+  const history = [];
+  globalThis.fetch = async url => {
+    const u = new URL(String(url));
+    const ok = body => new Response(JSON.stringify({ error: false, ...body }), { status: 200 });
+    if (u.pathname.endsWith('/login.json')) return ok({ session: 'S' });
+    if (u.pathname.endsWith('/get-open-trades.json')) return ok({ openTrades: [] });
+    if (u.pathname.endsWith('/get-history.json')) {
+      history.push(u.searchParams.get('id'));
+      return ok({ history: [{ openTime: '10/10/2026 08:00', closeTime: '10/10/2026 08:00', action: 'Withdrawal', profit: -3000 }] });
+    }
+    return ok({ accounts: [
+      { id: 1, name: 'Funded', balance: 102000, equity: 102000, deposits: 100000, withdrawals: 3000, demo: true },
+      { id: 2, name: 'Demo', balance: 5000, equity: 5000, demo: true },
+    ] });
+  };
+  await env.KV.put('state', JSON.stringify({ rev: 1, state: { linkedMeta: { 'mfx:1': { funded: true, split: 80 } } } }));
+  const { data } = await call(env, '/api/myfxbook/add', { method: 'POST', cookie });
+  assert.deepEqual(history, ['1']);
+  assert.deepEqual(data.connections[0].accounts[0].transactions.map(t => [t.kind, t.amount]), [['withdrawal', -3000]]);
+});
+
 test('Myfxbook zonder instellingen of accounts: duidelijke fout', async () => {
   const env = makeEnv();
   const cookie = await login(env);

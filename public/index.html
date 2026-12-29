@@ -153,7 +153,7 @@
             <section class="card">
               <div class="card-head">
                 <h2>Payouts funded accounts</h2>
-                <button class="btn small" id="btn-add-payout">+ Payout</button>
+                <button class="btn small" id="btn-add-funded">+ Funded account</button>
               </div>
               <div id="payouts"></div>
             </section>
@@ -388,6 +388,22 @@
         <span><b>Cent-account</b> — bedragen staan in centen (bv. 10.000 = 100 dollar) en worden gedeeld door 100</span>
       </label>
 
+      <div id="funded-box" class="bonus-box" hidden>
+        <label class="check">
+          <input type="checkbox" name="funded">
+          <span><b>Funded account</b> — het geld is van de prop firm: telt niet mee in je vermogen, enkel jouw deel van de winst telt als payout</span>
+        </label>
+        <div class="form-grid" id="funded-fields" hidden>
+          <label>Jouw profit split (%)
+            <input name="split" type="number" min="1" max="100" step="any" inputmode="decimal">
+          </label>
+          <label>Startbedrag van het account
+            <input name="startSize" type="number" min="0" step="any" inputmode="decimal" placeholder="bv. 100000">
+          </label>
+        </div>
+        <p class="hint" id="funded-preview"></p>
+      </div>
+
       <div id="credit-label" class="bonus-box" hidden>
         <label id="bonus-pct-wrap">Bonus van de broker (%)
           <input name="bonusPct" type="number" min="0" step="any" inputmode="decimal" autocomplete="off">
@@ -445,6 +461,7 @@
   <dialog id="payout-dialog">
     <form id="payout-form" method="dialog">
       <h2 id="payout-dialog-title">Payout</h2>
+      <p class="hint">Enkel voor accounts die niet gekoppeld zijn. Bij gekoppelde funded accounts gaat het vanzelf; noteer je ze hier ook, dan tellen ze dubbel.</p>
       <div class="form-grid">
         <label>Prop firm
           <input name="firm" required placeholder="bv. FTMO" list="payout-firms" autocomplete="off">
