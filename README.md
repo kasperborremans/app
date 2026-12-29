@@ -27,7 +27,7 @@ Alles is gratis. Het dashboard draait als **Cloudflare Worker**.
 1. Maak een gratis account op [dash.cloudflare.com](https://dash.cloudflare.com/sign-up).
 2. Ga naar **Workers & Pages → Create → Import a repository**, koppel GitHub en kies deze repository (`kasperborremans/app`) en de juiste branch.
 3. Laat de instellingen staan en klik **Deploy**. Cloudflare maakt automatisch de opslag (KV) aan.
-   Controleer daarna bij **Settings → Build → Previews Base** dat het *Deploy command* `npx wrangler versions upload` is (niet `npx wrangler preview`, dat bestaat niet meer). Anders mislukt de build bij elke pull request.
+   Zet daarna bij **Settings → Build → Previews Base** de optie *Builds for Preview branches* uit. Testversies per pull request zijn voor deze app niet ingesteld, waardoor die build anders bij elke pull request mislukt. De hoofdbranch wordt na het mergen gewoon automatisch online gezet.
 4. Je krijgt een adres zoals `https://vermogen.<jouwnaam>.workers.dev`. Noteer het.
 
 ### 2. Wachtwoord instellen
