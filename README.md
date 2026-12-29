@@ -10,6 +10,7 @@ Persoonlijk dashboard om al je geld in één oogopslag te zien — op je gsm én
 - **Overzicht**: je vermogen, het verloop en de laatste transacties van al je rekeningen (betalingen, stortingen, winst/verlies van trades)
 - **Maandoverzicht**: inkomsten, uitgaven, overschot en spaarquote per maand, met je grootste uitgaven (overschrijvingen tussen je eigen rekeningen tellen niet mee)
 - **Spaardoelen**: een bedrag tegen een datum, voor je hele vermogen of enkele rekeningen, met hoeveel je per maand nodig hebt en of je op schema zit
+- **Payouts funded accounts**: koppel je funded account via Myfxbook, duid het onder *Gekoppelde accounts* aan met **Funded?** en vul je profit split in. Wachtend = winst boven het startbedrag × split, elke opname × split = ontvangen payout. Het account zelf telt niet mee in je vermogen. Niet-gekoppelde payouts kan je zelf noteren
 - **Rekeningen**: elke rekening apart; tik erop voor een eigen grafiek, de stijging/daling en de recentste transacties
 - **Instellingen**: account, gekoppelde accounts, thema, wisselkoersen, back-up
 - Transacties komen automatisch van de bank (Enable Banking) en van MetaTrader (Myfxbook/MetaApi: stortingen, opnames, gesloten trades — de bonus telt niet mee). Bij zelf bijgehouden rekeningen wordt elke saldowijziging gelogd.
@@ -26,7 +27,7 @@ Alles is gratis. Het dashboard draait als **Cloudflare Worker**.
 1. Maak een gratis account op [dash.cloudflare.com](https://dash.cloudflare.com/sign-up).
 2. Ga naar **Workers & Pages → Create → Import a repository**, koppel GitHub en kies deze repository (`kasperborremans/app`) en de juiste branch.
 3. Laat de instellingen staan en klik **Deploy**. Cloudflare maakt automatisch de opslag (KV) aan.
-   Controleer daarna bij **Settings → Build → Previews Base** dat het *Deploy command* `npx wrangler versions upload` is (niet `npx wrangler preview`, dat bestaat niet meer). Anders mislukt de build bij elke pull request.
+   Zet daarna bij **Settings → Build → Previews Base** de optie *Builds for Preview branches* uit. Testversies per pull request zijn voor deze app niet ingesteld, waardoor die build anders bij elke pull request mislukt. De hoofdbranch wordt na het mergen gewoon automatisch online gezet.
 4. Je krijgt een adres zoals `https://vermogen.<jouwnaam>.workers.dev`. Noteer het.
 
 ### 2. Wachtwoord instellen

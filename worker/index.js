@@ -459,7 +459,10 @@ async function refreshMfx(env, conn) {
   const previous = new Map((conn.accounts || []).map(a => [a.key, a]));
   // Open winst/verlies apart ophalen: equity = saldo + credit + open winst/verlies,
   // dus zonder dit getal is de credit (bonus) niet van de open winst te onderscheiden.
-  const openProfit = await Promise.all(accounts.map(a => (a.demo ? null : mfxOpenProfit(env, a.id))));
+  // Demo-accounts slaan we over, tenzij ze als funded account zijn aangeduid (prop firms werken vaak met demo's).
+  const linkedMeta = (await getJSON(env, 'state', { state: null })).state?.linkedMeta || {};
+  const skip = a => !!a.demo && !linkedMeta[`mfx:${a.id}`]?.funded;
+  const openProfit = await Promise.all(accounts.map(a => (skip(a) ? null : mfxOpenProfit(env, a.id))));
   conn.accounts = accounts.map((a, i) => ({
     key: `mfx:${a.id}`,
     name: a.name || `Account ${a.accountId || a.id}`,
@@ -478,11 +481,11 @@ async function refreshMfx(env, conn) {
     updatedAt: a.lastUpdateDate ? parseMfxDate(a.lastUpdateDate) : new Date().toISOString(),
     mfxId: a.id,
   }));
-  // De gratis API laat 100 verzoeken per dag toe: enkel echte accounts, demo's overslaan.
+  // De gratis API laat 100 verzoeken per dag toe: gewone demo's overslaan.
   for (const acc of conn.accounts) {
     const prev = previous.get(acc.key);
     if (prev?.transactions) acc.transactions = prev.transactions;
-    if (acc.demo) continue;
+    if (skip({ id: acc.mfxId, demo: acc.demo })) continue;
     await keepTx(acc, async () => {
       const data = await mfxGet(env, 'get-history', { id: acc.mfxId });
       return (data.history || []).map(h => mfxHistoryTx(h, acc.currency)).filter(Boolean);

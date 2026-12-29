@@ -28,7 +28,7 @@ const DEFAULT_RATES = { EUR: 1, USD: 0.86, GBP: 1.15, CHF: 1.07 };
 /* ---------- State ---------- */
 
 function emptyState() {
-  return { version: 2, rates: { ...DEFAULT_RATES }, accounts: [], history: [], linkedMeta: {}, manualTx: [], goals: [] };
+  return { version: 2, rates: { ...DEFAULT_RATES }, accounts: [], history: [], linkedMeta: {}, manualTx: [], goals: [], payouts: [] };
 }
 
 function normalizeState(s) {
@@ -57,6 +57,7 @@ function normalizeState(s) {
       ? s.history.filter(h => h && h.date).map(h => ({
           date: String(h.date), net: Number(h.net) || 0, byType: h.byType || {},
           ...(h.byAccount && typeof h.byAccount === 'object' ? { byAccount: h.byAccount } : {}),
+          ...(h.funded && typeof h.funded === 'object' ? { funded: h.funded } : {}),
         })).sort((a, b) => a.date.localeCompare(b.date))
       : [],
     linkedMeta: s.linkedMeta && typeof s.linkedMeta === 'object' ? s.linkedMeta : {},
@@ -78,6 +79,25 @@ function normalizeState(s) {
       deadline: /^\d{4}-\d{2}$/.test(g.deadline) ? g.deadline : '',
       accountIds: Array.isArray(g.accountIds) ? g.accountIds.map(String) : [],
     })) : [],
+    // Payouts van funded accounts; eur = waarde in euro op het moment van ontvangst.
+    payouts: Array.isArray(s.payouts) ? s.payouts.filter(p => p && Number(p.amount) > 0).map(p => {
+      const isDay = d => /^\d{4}-\d{2}-\d{2}$/.test(d);
+      const requested = isDay(p.requested) ? p.requested : isDay(p.paid) ? p.paid : todayISO();
+      const isPaid = p.status === 'paid';
+      return {
+        id: String(p.id || uid()),
+        firm: String(p.firm || 'Prop firm'),
+        account: String(p.account || ''),
+        amount: Number(p.amount),
+        currency: String(p.currency || 'USD'),
+        status: isPaid ? 'paid' : 'pending',
+        requested,
+        paid: isPaid ? (isDay(p.paid) ? p.paid : requested) : '',
+        eur: isPaid && Number(p.eur) > 0 ? Number(p.eur) : null,
+        // Automatisch gevonden opname op een gekoppeld funded account; gross = vóór de profit split.
+        ...(p.accountKey ? { accountKey: String(p.accountKey), gross: Number(p.gross) || 0 } : {}),
+      };
+    }) : [],
   };
 }
 
@@ -270,36 +290,58 @@ function linkedAmount(a, meta, institution) {
   };
 }
 
-/** Alle rekeningen: zelf bijgehouden + automatisch gekoppelde. */
+/** Gekoppelde rekening zoals de app ze gebruikt, met de eigen instellingen (meta) toegepast. */
+function linkedAccount(c, a) {
+  const meta = state.linkedMeta[a.key] || {};
+  const amount = linkedAmount(a, meta, c.institution);
+  const funded = !!meta.funded && c.kind !== 'eb';
+  return {
+    id: a.key,
+    linked: true,
+    funded,
+    connId: c.id,
+    name: meta.name || a.name,
+    institution: c.institution,
+    type: TYPE[meta.type] ? meta.type : (c.kind === 'eb' ? 'bank' : 'broker'),
+    currency: amount.currency,
+    balance: funded ? amount.gross : amount.balance,
+    cent: amount.cent,
+    bonus: funded ? 0 : amount.bonus,
+    bonusPct: amount.bonusPct,
+    raw: a,
+    pending: a.balance == null,
+    holdings: [],
+    note: '',
+    updatedAt: a.updatedAt || c.checkedAt || new Date().toISOString(),
+    error: c.error || null,
+  };
+}
+
+/** Verborgen? Demo's standaard wel, behalve funded accounts (die zijn bij prop firms vaak een demo). */
+function isHidden(a) {
+  const meta = state.linkedMeta[a.key] || {};
+  return meta.hidden ?? (!!a.demo && !meta.funded);
+}
+
+function linkedAccounts() {
+  return remote.connections.flatMap(c => (c.accounts || []).filter(a => !isHidden(a)).map(a => linkedAccount(c, a)));
+}
+
+/** Alle eigen rekeningen: zelf bijgehouden + automatisch gekoppelde. Funded accounts horen hier niet bij. */
 function allAccounts() {
-  const linked = [];
-  for (const c of remote.connections) {
-    for (const a of c.accounts || []) {
-      const meta = state.linkedMeta[a.key] || {};
-      if (meta.hidden ?? a.demo) continue;
-      const amount = linkedAmount(a, meta, c.institution);
-      linked.push({
-        id: a.key,
-        linked: true,
-        connId: c.id,
-        name: meta.name || a.name,
-        institution: c.institution,
-        type: TYPE[meta.type] ? meta.type : (c.kind === 'eb' ? 'bank' : 'broker'),
-        currency: amount.currency,
-        balance: amount.balance,
-        cent: amount.cent,
-        bonus: amount.bonus,
-        bonusPct: amount.bonusPct,
-        raw: a,
-        pending: a.balance == null,
-        holdings: [],
-        note: '',
-        updatedAt: a.updatedAt || c.checkedAt || new Date().toISOString(),
-        error: c.error || null,
-      });
-    }
-  }
-  return [...state.accounts, ...linked];
+  return [...state.accounts, ...linkedAccounts().filter(a => !a.funded)];
+}
+
+/** Funded accounts: het geld is van de prop firm, enkel jouw deel van de winst telt. */
+function fundedAccounts() {
+  return linkedAccounts().filter(a => a.funded);
+}
+
+/** Vermogen in een momentopname, zonder accounts die intussen als funded zijn aangeduid. */
+function snapshotNet(h) {
+  let net = h.net;
+  for (const [id, v] of Object.entries(h.byAccount || {})) if (state.linkedMeta[id]?.funded) net -= v;
+  return net;
 }
 
 function totals() {
@@ -319,7 +361,9 @@ function todayISO(d = new Date()) {
 
 /** Werkt de momentopname van vandaag bij. Geeft true terug als er iets veranderd is. */
 function recordSnapshot() {
-  if (!allAccounts().length) return false;
+  const payoutsChanged = syncFundedPayouts();
+  const fundedValues = fundedAccounts().filter(a => !a.pending).map(a => [a.id, round2(eurValue(a))]);
+  if (!allAccounts().length && !fundedValues.length) return payoutsChanged;
   const t = totals();
   const date = todayISO();
   const snap = {
@@ -328,10 +372,12 @@ function recordSnapshot() {
     byType: Object.fromEntries(Object.entries(t.byType).map(([k, v]) => [k, round2(v)])),
     // Per rekening, voor de grafiek van elke rekening apart.
     byAccount: Object.fromEntries(allAccounts().filter(a => !a.pending).map(a => [a.id, round2(eurValue(a))])),
+    // Funded accounts apart: wel een grafiek, maar geen deel van het vermogen.
+    ...(fundedValues.length ? { funded: Object.fromEntries(fundedValues) } : {}),
   };
   const last = state.history[state.history.length - 1];
   if (last && last.date === date) {
-    if (JSON.stringify(last) === JSON.stringify(snap)) return false;
+    if (JSON.stringify(last) === JSON.stringify(snap)) return payoutsChanged;
     state.history[state.history.length - 1] = snap;
   } else {
     state.history.push(snap);
@@ -450,7 +496,7 @@ $('#login-form').addEventListener('submit', async e => {
 function render() {
   const t = totals();
   const accounts = allAccounts();
-  const hasAccounts = accounts.length > 0;
+  const hasAccounts = accounts.length > 0 || fundedAccounts().length > 0;
 
   $('#empty-state').hidden = hasAccounts;
   $('#dashboard').hidden = !hasAccounts;
@@ -472,6 +518,7 @@ function render() {
   renderAllTransactions(accounts);
   renderMonth(accounts);
   renderGoals();
+  renderPayouts();
   if (route === 'overzicht' && hasAccounts) renderNetChart();
   if (route === 'rekening') renderAccountPage(routeArg);
 }
@@ -485,7 +532,7 @@ function renderDelta(net, count) {
     box.textContent = count ? 'Eerste momentopname van vandaag.' : '';
     return;
   }
-  box.append(deltaChip(net - prev.net, prev.net), ` sinds ${fmtDate.format(parseDate(prev.date))}`);
+  box.append(deltaChip(net - snapshotNet(prev), snapshotNet(prev)), ` sinds ${fmtDate.format(parseDate(prev.date))}`);
 }
 
 /** Procentuele wijziging, of null als dat niets zegt (vertrek vanaf ±0, bv. vóór de eerste storting). */
@@ -597,7 +644,7 @@ function inRange(points) {
 }
 
 function netSeries() {
-  return state.history.map(h => ({ t: parseDate(h.date).getTime(), v: h.net }));
+  return state.history.map(h => ({ t: parseDate(h.date).getTime(), v: snapshotNet(h) }));
 }
 
 function renderNetChart() {
@@ -607,7 +654,7 @@ function renderNetChart() {
 }
 
 function rerenderCharts() {
-  if (route === 'overzicht' && allAccounts().length) renderNetChart();
+  if (route === 'overzicht' && !$('#dashboard').hidden) renderNetChart();
   if (route === 'rekening') renderAccountPage(routeArg);
 }
 
@@ -1004,7 +1051,7 @@ function goalValue(g) {
 
 /** Waarde van het doel in een momentopname, of null als die rekeningen er toen nog niet in stonden. */
 function goalValueAt(g, h) {
-  if (!g.accountIds.length) return h.net;
+  if (!g.accountIds.length) return snapshotNet(h);
   const ids = g.accountIds.filter(id => h.byAccount && id in h.byAccount);
   return ids.length ? ids.reduce((s, id) => s + h.byAccount[id], 0) : null;
 }
@@ -1134,6 +1181,261 @@ goalForm.addEventListener('submit', e => {
   save();
 });
 
+/* ---------- Payouts van funded accounts ---------- */
+
+const PAYOUTS_SHOWN = 5;
+let payoutsAll = false;
+
+/** Startbedrag van een account: de stortingen zoals de broker ze doorgeeft, of null als die onbekend zijn. */
+function detectedStart(a) {
+  const dep = Number(a.raw.deposits) || 0;
+  return dep > 0 ? round2(dep / (a.cent ? 100 : 1)) : null;
+}
+
+/** Winst die nu op een funded account staat (gesloten trades) en jouw deel daarvan. */
+function fundedInfo(a, meta = state.linkedMeta[a.id] || {}) {
+  const split = meta.split ?? 80;
+  const start = meta.startSize ?? detectedStart(a);
+  const cash = a.raw.cashBalance != null ? Number(a.raw.cashBalance) / (a.cent ? 100 : 1) : a.balance;
+  const profit = start != null && !a.pending ? cash - start : null;
+  return { split, start, profit, share: Math.max(0, profit ?? 0) * split / 100, currency: a.currency };
+}
+
+function fundedText(i) {
+  if (i.profit == null) return el('span', {}, 'Vul het startbedrag in om je deel te berekenen.');
+  const m = v => el('span', { class: 'money' }, moneyIn(v, i.currency));
+  return i.profit > 0
+    ? el('span', {}, 'Winst ', m(i.profit), ` × ${i.split}% = `, m(i.share), ' voor jou')
+    : el('span', {}, 'Geen winst om uit te betalen (', m(i.profit), ' t.o.v. het startbedrag)');
+}
+
+/**
+ * Elke opname op een funded account is een payout: opname × split. We bewaren ze, want de
+ * broker geeft enkel recente transacties door. Geeft true terug als er iets veranderd is.
+ */
+function syncFundedPayouts() {
+  const before = JSON.stringify(state.payouts);
+  // Niet langer funded: de automatisch gevonden payouts vervallen.
+  state.payouts = state.payouts.filter(p => !p.accountKey || state.linkedMeta[p.accountKey]?.funded);
+  for (const a of fundedAccounts()) {
+    const { split } = fundedInfo(a);
+    for (const t of accountTransactions(a)) {
+      if (t.kind !== 'withdrawal') continue;
+      const id = `auto:${a.id}:${t.id}`;
+      let p = state.payouts.find(x => x.id === id);
+      if (!p) {
+        const day = todayISO(new Date(t.date));
+        p = { id, status: 'paid', requested: day, paid: day, eur: null, accountKey: a.id };
+        state.payouts.push(p);
+      }
+      const gross = round2(Math.abs(t.amount));
+      const amount = round2(gross * split / 100);
+      if (p.eur == null || p.amount !== amount || p.currency !== t.currency) p.eur = round2(amount * rate(t.currency));
+      Object.assign(p, { firm: a.name, account: a.raw.server || '', gross, amount, currency: t.currency });
+    }
+  }
+  return JSON.stringify(state.payouts) !== before;
+}
+
+/** Opnames die de broker wel in het totaal meetelt, maar waarvan de transactie te oud is om op te halen. */
+function olderPayoutsEur() {
+  return fundedAccounts().reduce((sum, a) => {
+    const total = Math.abs(Number(a.raw.withdrawals) || 0) / (a.cent ? 100 : 1);
+    const known = state.payouts.filter(p => p.accountKey === a.id).reduce((s, p) => s + p.gross, 0);
+    const rest = total - known;
+    return rest > 1 ? sum + rest * fundedInfo(a).split / 100 * rate(a.currency) : sum;
+  }, 0);
+}
+
+/** Ontvangen payouts houden de wisselkoers van toen; wachtende volgen de koers van vandaag. */
+const payoutEur = p => (p.status === 'paid' && p.eur != null ? p.eur : p.amount * rate(p.currency));
+
+function payoutTotals() {
+  const year = todayISO().slice(0, 4);
+  const out = { received: 0, thisYear: 0, pending: 0, pendingCount: 0 };
+  for (const p of state.payouts) {
+    const eur = payoutEur(p);
+    if (p.status === 'paid') {
+      out.received += eur;
+      if (p.paid.startsWith(year)) out.thisYear += eur;
+    } else {
+      out.pending += eur;
+      out.pendingCount++;
+    }
+  }
+  for (const a of fundedAccounts()) {
+    const i = fundedInfo(a);
+    out.pending += i.share * rate(i.currency);
+  }
+  out.older = olderPayoutsEur();
+  out.received += out.older;
+  return out;
+}
+
+function renderPayouts() {
+  const box = $('#payouts');
+  const funded = fundedAccounts();
+  const manual = el('button', { type: 'button', class: 'btn small', onclick: () => openPayoutDialog() }, '✍️ Payout zelf noteren');
+  if (!state.payouts.length && !funded.length) {
+    box.replaceChildren(
+      el('p', { class: 'hint' }, 'Trade je met funded accounts? Koppel ze via Myfxbook, net als je live account, en vul je profit split in. Je ziet dan automatisch hoeveel je kreeg en hoeveel er klaarstaat.'),
+      manual);
+    return;
+  }
+  const t = payoutTotals();
+  const stat = (label, value, cls = '') => el('div', { class: 'month-stat' },
+    el('div', { class: 'label' }, label),
+    el('div', { class: `val money ${cls}` }, money(value)));
+
+  // Wachtende bovenaan, daarna de ontvangen payouts; telkens de nieuwste eerst.
+  const day = p => (p.status === 'paid' ? p.paid : p.requested);
+  const list = [...state.payouts].sort((a, b) =>
+    (a.status === 'paid') - (b.status === 'paid') || day(b).localeCompare(day(a)));
+  // Wat nog wacht is altijd zichtbaar.
+  const limit = Math.max(PAYOUTS_SHOWN, t.pendingCount);
+  const shown = payoutsAll ? list : list.slice(0, limit);
+
+  box.replaceChildren(...[
+    el('div', { class: 'month-stats' },
+      stat('Wachtend', t.pending),
+      stat('Dit jaar', t.thisYear, 'pos-val'),
+      stat('Totaal gekregen', t.received, 'pos-val')),
+    funded.length ? el('div', { class: 'month-sub' }, 'Funded accounts') : null,
+    funded.length ? el('ul', { class: 'tx-list' }, funded.map(fundedRow)) : null,
+    funded.length && shown.length ? el('div', { class: 'month-sub' }, 'Payouts') : null,
+    el('ul', { class: 'tx-list payout-list' }, shown.map(payoutRow)),
+    list.length > limit
+      ? el('button', { type: 'button', class: 'btn small more', onclick: () => { payoutsAll = !payoutsAll; renderPayouts(); } },
+          payoutsAll ? 'Minder tonen' : `Alle ${list.length} tonen`)
+      : null,
+    t.older ? el('p', { class: 'hint' }, 'In het totaal zit ook ', el('span', { class: 'money' }, money(t.older)), ' uit oudere opnames waarvan de datum niet meer op te halen is.') : null,
+    el('p', { class: 'hint' }, (funded.length ? 'Wachtend = jouw deel van de winst die nu op je funded accounts staat. Elke opname telt als ontvangen payout. ' : '')
+      + 'Payouts tellen pas mee in je vermogen als het geld op je rekening staat.'),
+    manual,
+  ].filter(Boolean));
+}
+
+function fundedRow(a) {
+  const i = fundedInfo(a);
+  const open = () => (i.start == null ? openAccountDialog(a) : navigate(`rekening/${encodeURIComponent(a.id)}`));
+  const li = el('li', { class: 'tx clickable', tabindex: '0', role: 'link', 'aria-label': `${a.name} openen` },
+    el('span', { class: 'tx-ico trade', 'aria-hidden': 'true' }, '⇅'),
+    el('div', { class: 'tx-main' },
+      el('div', { class: 'tx-label' }, a.name, a.error ? el('span', { class: 'badge warn', title: a.error }, '⚠️') : null),
+      el('div', { class: 'tx-sub' }, fundedText(i))),
+    el('div', { class: 'tx-amt' },
+      el('div', { class: 'money' }, i.start == null ? '—' : moneyIn(i.share, i.currency)),
+      i.start != null && i.currency !== 'EUR' ? el('div', { class: 'acc-orig money' }, `≈ ${moneyIn(i.share * rate(i.currency), 'EUR')}`) : null));
+  li.addEventListener('click', open);
+  li.addEventListener('keydown', e => { if (e.key === 'Enter') open(); });
+  return li;
+}
+
+function payoutRow(p) {
+  const isPaid = p.status === 'paid';
+  const days = Math.max(0, Math.round((parseDate(todayISO()) - parseDate(p.requested)) / 864e5));
+  const sub = [
+    p.account || null,
+    p.gross ? el('span', { class: 'money' }, `${Math.round(p.amount / p.gross * 1000) / 10}% van ${moneyIn(p.gross, p.currency)}`) : null,
+    isPaid
+      ? `ontvangen ${fmtDate.format(parseDate(p.paid))}`
+      : `aangevraagd ${fmtDate.format(parseDate(p.requested))}${days ? ` · wacht ${days} ${days === 1 ? 'dag' : 'dagen'}` : ''}`,
+  ].filter(Boolean).flatMap((x, i) => (i ? [' · ', x] : [x]));
+  // Automatisch gevonden payouts pas je aan via de split van het account.
+  const open = () => (p.accountKey ? navigate(`rekening/${encodeURIComponent(p.accountKey)}`) : openPayoutDialog(p));
+  const li = el('li', { class: 'tx clickable', tabindex: '0', 'aria-label': `Payout ${p.firm} openen` },
+    el('span', { class: `tx-ico ${isPaid ? 'in' : 'wait'}`, 'aria-hidden': 'true' }, isPaid ? '↓' : '⏳'),
+    el('div', { class: 'tx-main' },
+      el('div', { class: 'tx-label' }, p.firm),
+      el('div', { class: 'tx-sub' }, sub)),
+    el('div', { class: 'tx-amt' },
+      el('div', { class: `money ${isPaid ? 'pos-val' : ''}` }, moneyIn(p.amount, p.currency)),
+      p.currency !== 'EUR' ? el('div', { class: 'acc-orig money' }, `≈ ${moneyIn(payoutEur(p), 'EUR')}`) : null,
+      isPaid ? null : el('button', { type: 'button', class: 'btn small payout-done', onclick: e => {
+        e.stopPropagation();
+        Object.assign(p, { status: 'paid', paid: todayISO(), eur: round2(p.amount * rate(p.currency)) });
+        save();
+        toast(`Payout van ${p.firm} ontvangen ✔`);
+      } }, '✓ Ontvangen'))
+  );
+  li.addEventListener('click', open);
+  li.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target === li) open(); });
+  return li;
+}
+
+const payoutDlg = $('#payout-dialog');
+const payoutForm = $('#payout-form');
+let editingPayout = null;
+
+function openPayoutDialog(p = null) {
+  editingPayout = p;
+  const f = payoutForm.elements;
+  $('#payout-dialog-title').textContent = p ? 'Payout bewerken' : 'Nieuwe payout';
+  $('#btn-payout-delete').hidden = !p;
+  $('#payout-firms').replaceChildren(...[...new Set(state.payouts.filter(x => !x.accountKey).map(x => x.firm))].sort().map(x => el('option', { value: x })));
+  const curs = new Set(['USD', 'EUR', 'GBP', ...Object.keys(state.rates), ...Object.keys(remote.rates?.rates || {}), ...(p ? [p.currency] : [])]);
+  f.currency.replaceChildren(...[...curs].map(c => el('option', { value: c }, c)));
+  // Een nieuwe payout krijgt de munt van de vorige.
+  f.currency.value = p?.currency || state.payouts[state.payouts.length - 1]?.currency || 'USD';
+  f.firm.value = p?.firm || '';
+  f.account.value = p?.account || '';
+  f.amount.value = p?.amount || '';
+  f.status.value = p?.status || 'pending';
+  f.requested.value = p?.requested || todayISO();
+  f.paid.value = p?.paid || '';
+  syncPayoutStatus();
+  payoutDlg.showModal();
+  if (!p) f.firm.focus();
+}
+
+function syncPayoutStatus() {
+  const f = payoutForm.elements;
+  const isPaid = f.status.value === 'paid';
+  $('#payout-paid-label').hidden = !isPaid;
+  f.paid.required = isPaid;
+  if (isPaid && !f.paid.value) f.paid.value = todayISO();
+}
+
+payoutForm.elements.status.addEventListener('change', syncPayoutStatus);
+$('#btn-add-funded').addEventListener('click', () => {
+  const hasBroker = remote.connections.some(c => c.kind !== 'eb' && c.accounts?.length);
+  if (!hasBroker) return chooseMfx();
+  navigate('koppelingen');
+  toast('Tik bij je account op "Funded?" en vul je split in. Staat het er niet bij? Voeg het toe op myfxbook.com en vernieuw.');
+});
+$('#btn-payout-cancel').addEventListener('click', () => payoutDlg.close());
+$('#btn-payout-delete').addEventListener('click', () => {
+  if (!editingPayout || !confirm(`Payout van ${editingPayout.firm} verwijderen?`)) return;
+  state.payouts = state.payouts.filter(p => p.id !== editingPayout.id);
+  payoutDlg.close();
+  save();
+});
+
+payoutForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const f = payoutForm.elements;
+  const amount = Number(f.amount.value);
+  if (!(amount > 0)) return;
+  const isPaid = f.status.value === 'paid';
+  const data = {
+    firm: f.firm.value.trim() || 'Prop firm',
+    account: f.account.value.trim(),
+    amount,
+    currency: f.currency.value,
+    status: f.status.value,
+    requested: f.requested.value,
+    paid: isPaid ? f.paid.value : '',
+  };
+  const old = editingPayout && state.payouts.find(p => p.id === editingPayout.id);
+  // De bewaarde koers blijft gelden zolang bedrag, munt en ontvangstdatum niet wijzigen.
+  const keep = old?.eur != null && ['amount', 'currency', 'status', 'paid'].every(k => old[k] === data[k]);
+  data.eur = !isPaid ? null : keep ? old.eur : round2(amount * rate(data.currency));
+  if (old) Object.assign(old, data);
+  else state.payouts.push({ id: uid(), ...data });
+  payoutDlg.close();
+  save();
+});
+
 /* ---------- Rekeningen ---------- */
 
 /**
@@ -1144,8 +1446,8 @@ function accountSeries(a) {
   const cur = round2(eurValue(a));
   const today = parseDate(todayISO()).getTime();
   const points = state.history
-    .filter(h => h.byAccount && a.id in h.byAccount)
-    .map(h => ({ t: parseDate(h.date).getTime(), v: h.byAccount[a.id] }));
+    .map(h => ({ t: parseDate(h.date).getTime(), v: h.byAccount?.[a.id] ?? h.funded?.[a.id] }))
+    .filter(p => p.v != null);
   if (points.length && points[points.length - 1].t === today) points[points.length - 1].v = cur;
   else points.push({ t: today, v: cur });
   if (points.length >= 2 || a.pending) return { points, estimated: false };
@@ -1236,7 +1538,7 @@ function accountRow(a, mode = 'type') {
 }
 
 function renderAccountPage(id) {
-  const a = allAccounts().find(x => x.id === id);
+  const a = [...allAccounts(), ...fundedAccounts()].find(x => x.id === id);
   const hero = $('#acc-hero');
   if (!a) {
     $('#page-title').textContent = 'Rekening';
@@ -1274,7 +1576,9 @@ function renderAccountPage(id) {
     trades.length
       ? el('div', { class: 'hero-delta' }, deltaChip(tradeResult, 0), ` resultaat uit ${trades.length} ${trades.length === 1 ? 'trade' : 'trades'}`)
       : null,
+    a.funded ? el('div', { class: 'hero-delta' }, fundedText(fundedInfo(a))) : null,
     el('p', { class: 'hint' },
+      a.funded ? 'Funded account: telt niet mee in je vermogen · ' : '',
       a.linked ? `🔗 Automatisch gekoppeld · opgehaald ${when(a.updatedAt)}` : `✍️ Zelf bijgehouden · bijgewerkt ${fmtDate.format(new Date(a.updatedAt))}`,
       a.bonus ? ` · excl. ${moneyIn(a.bonus, a.currency)} bonus van de broker` : '',
       a.note ? ` · ${a.note}` : ''),
@@ -1323,7 +1627,8 @@ function fillSelects(extraCurrency) {
   $('#institutions').replaceChildren(...insts.map(i => el('option', { value: i })));
 }
 
-function openAccountDialog(a = null) {
+/** funded: meteen het vinkje "Funded account" aanzetten. */
+function openAccountDialog(a = null, { funded = false } = {}) {
   fillSelects(a?.currency);
   editing = a;
   const linked = !!a?.linked;
@@ -1344,6 +1649,12 @@ function openAccountDialog(a = null) {
   $('#credit-label').hidden = !broker;
   form.cent.checked = !!a?.cent;
   form.bonusPct.value = a?.bonusPct ?? 0;
+  $('#funded-box').hidden = !broker;
+  form.funded.checked = broker && (a.funded || funded);
+  const meta = (linked && state.linkedMeta[a.id]) || {};
+  form.split.value = meta.split ?? 80;
+  form.startSize.value = broker ? meta.startSize ?? detectedStart(a) ?? '' : '';
+  syncFundedUI();
   syncCreditHint();
   draftHoldings = a ? a.holdings.map(h => ({ ...h })) : [];
   syncTypeUI();
@@ -1385,6 +1696,26 @@ function syncCreditHint() {
   $('#bonus-preview').replaceChildren(...lines.flatMap((l, i) => (i ? [el('br'), l] : [l])));
 }
 
+/** Velden en voorbeeldberekening voor een funded account. */
+function syncFundedUI() {
+  const on = !$('#funded-box').hidden && form.funded.checked;
+  $('#funded-fields').hidden = !on;
+  form.split.disabled = form.startSize.disabled = !on;
+  form.split.required = form.startSize.required = on;
+  $('#credit-label').hidden = $('#funded-box').hidden || on;
+  $('#funded-preview').replaceChildren();
+  if (!on) return syncCreditHint();
+  const amt = linkedAmount(editing.raw, { cent: form.cent.checked }, editing.institution);
+  form.balance.value = round2(amt.gross);
+  $('#funded-preview').append(fundedText(fundedInfo(
+    { ...editing, cent: amt.cent, currency: amt.currency, balance: amt.gross },
+    { split: Number(form.split.value) || 0, startSize: Number(form.startSize.value) || null })));
+}
+
+form.funded.addEventListener('change', syncFundedUI);
+form.split.addEventListener('input', syncFundedUI);
+form.startSize.addEventListener('input', syncFundedUI);
+form.cent.addEventListener('change', syncFundedUI);
 form.cent.addEventListener('change', syncCreditHint);
 form.bonusPct.addEventListener('input', syncCreditHint);
 
@@ -1471,12 +1802,28 @@ form.addEventListener('submit', e => {
     const meta = { ...(state.linkedMeta[editing.id] || {}), name: form.name.value.trim(), type };
     if (!$('#cent-label').hidden) {
       meta.cent = form.cent.checked;
-      meta.bonusPct = Math.max(0, Number(String(form.bonusPct.value).replace(',', '.')) || 0);
+      meta.funded = form.funded.checked;
+      if (meta.funded) {
+        meta.split = Math.min(100, Math.max(0, Number(form.split.value) || 0));
+        const start = Number(form.startSize.value) || 0;
+        // Enkel een afwijkend startbedrag bewaren, zodat een latere scaling (extra storting) vanzelf meetelt.
+        if (start > 0 && start !== detectedStart({ ...editing, cent: meta.cent })) meta.startSize = start;
+        else delete meta.startSize;
+        if (meta.hidden) delete meta.hidden;
+      } else {
+        meta.bonusPct = Math.max(0, Number(String(form.bonusPct.value).replace(',', '.')) || 0);
+      }
       delete meta.credit;
     }
+    // Van demo's haalt de server pas transacties op als ze funded zijn: dan meteen vernieuwen.
+    const fetchNow = meta.funded && !editing.raw.transactions;
     state.linkedMeta[editing.id] = meta;
     dlg.close();
     save();
+    if (fetchNow) {
+      clearTimeout(saveTimer);
+      saving = saving.then(persist).then(refreshNow);
+    }
     return;
   }
   const data = {
@@ -1664,12 +2011,16 @@ function renderConnections() {
       (c.accounts || []).map(a => {
         const meta = state.linkedMeta[a.key] || {};
         return el('label', { class: 'conn-acc' },
-          el('input', { type: 'checkbox', checked: (meta.hidden ?? a.demo) ? false : '', onchange: e => {
+          el('input', { type: 'checkbox', checked: isHidden(a) ? false : '', onchange: e => {
             state.linkedMeta[a.key] = { ...meta, hidden: !e.target.checked };
             save();
           } }),
-          el('span', {}, meta.name || a.name, a.demo ? el('span', { class: 'hint' }, ' (demo)') : null, a.iban ? el('span', { class: 'hint' }, ` ${maskIban(a.iban)}`) : null),
-          el('span', { class: 'money' }, a.balance == null ? '…' : (amt => moneyIn(amt.balance, amt.currency) + (amt.cent ? ' (cent)' : ''))(linkedAmount(a, meta, c.institution)))
+          el('span', {}, meta.name || a.name, meta.funded ? el('span', { class: 'hint' }, ' (funded)') : a.demo ? el('span', { class: 'hint' }, ' (demo)') : null, a.iban ? el('span', { class: 'hint' }, ` ${maskIban(a.iban)}`) : null),
+          el('span', { class: 'money' }, a.balance == null ? '…' : (amt => moneyIn(meta.funded ? amt.gross : amt.balance, amt.currency) + (amt.cent ? ' (cent)' : ''))(linkedAmount(a, meta, c.institution))),
+          c.kind === 'eb' ? null : el('button', { type: 'button', class: 'btn small', onclick: e => {
+            e.preventDefault(); // anders schakelt het label ook het vinkje om
+            openAccountDialog(linkedAccount(c, a), { funded: true });
+          } }, meta.funded ? 'Split' : 'Funded?')
         );
       }),
       el('div', { class: 'row wrap' },
@@ -1769,7 +2120,7 @@ $('#import-file').addEventListener('change', async e => {
 });
 
 $('#btn-reset').addEventListener('click', () => {
-  if (!confirm('Alle zelf toegevoegde rekeningen en de geschiedenis wissen? Koppelingen blijven bestaan.')) return;
+  if (!confirm('Alle zelf toegevoegde rekeningen, spaardoelen, payouts en de geschiedenis wissen? Koppelingen blijven bestaan.')) return;
   state = emptyState();
   save();
   navigate('overzicht');
@@ -1836,6 +2187,12 @@ function loadDemo() {
   state.goals = [
     { id: uid(), name: 'Buffer', target: 15000, deadline: todayISO(nextYear).slice(0, 7), accountIds: [zicht.id, spaar.id] },
     { id: uid(), name: '€ 50.000 vermogen', target: 50000, deadline: '', accountIds: [] },
+  ];
+  const day = daysAgo => todayISO(new Date(Date.now() - daysAgo * 864e5));
+  state.payouts = [
+    { id: uid(), firm: 'FTMO', account: '100k #1', amount: 1840, currency: 'USD', status: 'pending', requested: day(3), paid: '', eur: null },
+    { id: uid(), firm: 'FundedNext', account: '50k', amount: 620, currency: 'USD', status: 'pending', requested: day(1), paid: '', eur: null },
+    { id: uid(), firm: 'FTMO', account: '100k #1', amount: 2310, currency: 'USD', status: 'paid', requested: day(38), paid: day(35), eur: round2(2310 * rate('USD')) },
   ];
   save();
 }
