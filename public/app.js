@@ -28,7 +28,7 @@ const DEFAULT_RATES = { EUR: 1, USD: 0.86, GBP: 1.15, CHF: 1.07 };
 /* ---------- State ---------- */
 
 function emptyState() {
-  return { version: 2, rates: { ...DEFAULT_RATES }, accounts: [], history: [], linkedMeta: {}, manualTx: [], goals: [] };
+  return { version: 2, rates: { ...DEFAULT_RATES }, accounts: [], history: [], linkedMeta: {}, manualTx: [], goals: [], payouts: [] };
 }
 
 function normalizeState(s) {
@@ -78,6 +78,23 @@ function normalizeState(s) {
       deadline: /^\d{4}-\d{2}$/.test(g.deadline) ? g.deadline : '',
       accountIds: Array.isArray(g.accountIds) ? g.accountIds.map(String) : [],
     })) : [],
+    // Payouts van funded accounts; eur = waarde in euro op het moment van ontvangst.
+    payouts: Array.isArray(s.payouts) ? s.payouts.filter(p => p && Number(p.amount) > 0).map(p => {
+      const isDay = d => /^\d{4}-\d{2}-\d{2}$/.test(d);
+      const requested = isDay(p.requested) ? p.requested : isDay(p.paid) ? p.paid : todayISO();
+      const isPaid = p.status === 'paid';
+      return {
+        id: String(p.id || uid()),
+        firm: String(p.firm || 'Prop firm'),
+        account: String(p.account || ''),
+        amount: Number(p.amount),
+        currency: String(p.currency || 'USD'),
+        status: isPaid ? 'paid' : 'pending',
+        requested,
+        paid: isPaid ? (isDay(p.paid) ? p.paid : requested) : '',
+        eur: isPaid && Number(p.eur) > 0 ? Number(p.eur) : null,
+      };
+    }) : [],
   };
 }
 
@@ -472,6 +489,7 @@ function render() {
   renderAllTransactions(accounts);
   renderMonth(accounts);
   renderGoals();
+  renderPayouts();
   if (route === 'overzicht' && hasAccounts) renderNetChart();
   if (route === 'rekening') renderAccountPage(routeArg);
 }
@@ -1134,6 +1152,163 @@ goalForm.addEventListener('submit', e => {
   save();
 });
 
+/* ---------- Payouts van funded accounts ---------- */
+
+const PAYOUTS_SHOWN = 5;
+let payoutsAll = false;
+
+/** Ontvangen payouts houden de wisselkoers van toen; wachtende volgen de koers van vandaag. */
+const payoutEur = p => (p.status === 'paid' && p.eur != null ? p.eur : p.amount * rate(p.currency));
+
+function payoutTotals() {
+  const year = todayISO().slice(0, 4);
+  const out = { received: 0, thisYear: 0, pending: 0, pendingCount: 0 };
+  for (const p of state.payouts) {
+    const eur = payoutEur(p);
+    if (p.status === 'paid') {
+      out.received += eur;
+      if (p.paid.startsWith(year)) out.thisYear += eur;
+    } else {
+      out.pending += eur;
+      out.pendingCount++;
+    }
+  }
+  return out;
+}
+
+function renderPayouts() {
+  const box = $('#payouts');
+  if (!state.payouts.length) {
+    box.replaceChildren(
+      el('p', { class: 'hint' }, 'Trade je met funded accounts? Noteer je payouts en zie hoeveel je al kreeg en hoeveel er nog onderweg is.'),
+      el('button', { type: 'button', class: 'btn small more', onclick: () => openPayoutDialog() }, '+ Eerste payout toevoegen'));
+    return;
+  }
+  const t = payoutTotals();
+  const stat = (label, value, cls = '') => el('div', { class: 'month-stat' },
+    el('div', { class: 'label' }, label),
+    el('div', { class: `val money ${cls}` }, money(value)));
+
+  // Wachtende bovenaan, daarna de ontvangen payouts; telkens de nieuwste eerst.
+  const day = p => (p.status === 'paid' ? p.paid : p.requested);
+  const list = [...state.payouts].sort((a, b) =>
+    (a.status === 'paid') - (b.status === 'paid') || day(b).localeCompare(day(a)));
+  // Wat nog wacht is altijd zichtbaar.
+  const limit = Math.max(PAYOUTS_SHOWN, t.pendingCount);
+  const shown = payoutsAll ? list : list.slice(0, limit);
+
+  box.replaceChildren(...[
+    el('div', { class: 'month-stats' },
+      stat(t.pendingCount ? `Wachtend (${t.pendingCount})` : 'Wachtend', t.pending),
+      stat('Dit jaar', t.thisYear, 'pos-val'),
+      stat('Totaal gekregen', t.received, 'pos-val')),
+    el('ul', { class: 'tx-list payout-list' }, shown.map(payoutRow)),
+    list.length > limit
+      ? el('button', { type: 'button', class: 'btn small more', onclick: () => { payoutsAll = !payoutsAll; renderPayouts(); } },
+          payoutsAll ? 'Minder tonen' : `Alle ${list.length} tonen`)
+      : null,
+    el('p', { class: 'hint' }, 'Payouts tellen niet apart mee in je vermogen: ze zitten erin zodra het geld op je rekening staat.'),
+  ].filter(Boolean));
+}
+
+function payoutRow(p) {
+  const isPaid = p.status === 'paid';
+  const days = Math.max(0, Math.round((parseDate(todayISO()) - parseDate(p.requested)) / 864e5));
+  const sub = [
+    p.account || null,
+    isPaid
+      ? `ontvangen ${fmtDate.format(parseDate(p.paid))}`
+      : `aangevraagd ${fmtDate.format(parseDate(p.requested))}${days ? ` · wacht ${days} ${days === 1 ? 'dag' : 'dagen'}` : ''}`,
+  ].filter(Boolean).join(' · ');
+  const open = () => openPayoutDialog(p);
+  const li = el('li', { class: 'tx clickable', tabindex: '0', 'aria-label': `Payout ${p.firm} bewerken` },
+    el('span', { class: `tx-ico ${isPaid ? 'in' : 'wait'}`, 'aria-hidden': 'true' }, isPaid ? '↓' : '⏳'),
+    el('div', { class: 'tx-main' },
+      el('div', { class: 'tx-label' }, p.firm),
+      el('div', { class: 'tx-sub' }, sub)),
+    el('div', { class: 'tx-amt' },
+      el('div', { class: `money ${isPaid ? 'pos-val' : ''}` }, moneyIn(p.amount, p.currency)),
+      p.currency !== 'EUR' ? el('div', { class: 'acc-orig money' }, `≈ ${moneyIn(payoutEur(p), 'EUR')}`) : null,
+      isPaid ? null : el('button', { type: 'button', class: 'btn small payout-done', onclick: e => {
+        e.stopPropagation();
+        Object.assign(p, { status: 'paid', paid: todayISO(), eur: round2(p.amount * rate(p.currency)) });
+        save();
+        toast(`Payout van ${p.firm} ontvangen ✔`);
+      } }, '✓ Ontvangen'))
+  );
+  li.addEventListener('click', open);
+  li.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target === li) open(); });
+  return li;
+}
+
+const payoutDlg = $('#payout-dialog');
+const payoutForm = $('#payout-form');
+let editingPayout = null;
+
+function openPayoutDialog(p = null) {
+  editingPayout = p;
+  const f = payoutForm.elements;
+  $('#payout-dialog-title').textContent = p ? 'Payout bewerken' : 'Nieuwe payout';
+  $('#btn-payout-delete').hidden = !p;
+  $('#payout-firms').replaceChildren(...[...new Set(state.payouts.map(x => x.firm))].sort().map(x => el('option', { value: x })));
+  const curs = new Set(['USD', 'EUR', 'GBP', ...Object.keys(state.rates), ...Object.keys(remote.rates?.rates || {}), ...(p ? [p.currency] : [])]);
+  f.currency.replaceChildren(...[...curs].map(c => el('option', { value: c }, c)));
+  // Een nieuwe payout krijgt de munt van de vorige.
+  f.currency.value = p?.currency || state.payouts[state.payouts.length - 1]?.currency || 'USD';
+  f.firm.value = p?.firm || '';
+  f.account.value = p?.account || '';
+  f.amount.value = p?.amount || '';
+  f.status.value = p?.status || 'pending';
+  f.requested.value = p?.requested || todayISO();
+  f.paid.value = p?.paid || '';
+  syncPayoutStatus();
+  payoutDlg.showModal();
+  if (!p) f.firm.focus();
+}
+
+function syncPayoutStatus() {
+  const f = payoutForm.elements;
+  const isPaid = f.status.value === 'paid';
+  $('#payout-paid-label').hidden = !isPaid;
+  f.paid.required = isPaid;
+  if (isPaid && !f.paid.value) f.paid.value = todayISO();
+}
+
+payoutForm.elements.status.addEventListener('change', syncPayoutStatus);
+$('#btn-add-payout').addEventListener('click', () => openPayoutDialog());
+$('#btn-payout-cancel').addEventListener('click', () => payoutDlg.close());
+$('#btn-payout-delete').addEventListener('click', () => {
+  if (!editingPayout || !confirm(`Payout van ${editingPayout.firm} verwijderen?`)) return;
+  state.payouts = state.payouts.filter(p => p.id !== editingPayout.id);
+  payoutDlg.close();
+  save();
+});
+
+payoutForm.addEventListener('submit', e => {
+  e.preventDefault();
+  const f = payoutForm.elements;
+  const amount = Number(f.amount.value);
+  if (!(amount > 0)) return;
+  const isPaid = f.status.value === 'paid';
+  const data = {
+    firm: f.firm.value.trim() || 'Prop firm',
+    account: f.account.value.trim(),
+    amount,
+    currency: f.currency.value,
+    status: f.status.value,
+    requested: f.requested.value,
+    paid: isPaid ? f.paid.value : '',
+  };
+  const old = editingPayout && state.payouts.find(p => p.id === editingPayout.id);
+  // De bewaarde koers blijft gelden zolang bedrag, munt en ontvangstdatum niet wijzigen.
+  const keep = old?.eur != null && ['amount', 'currency', 'status', 'paid'].every(k => old[k] === data[k]);
+  data.eur = !isPaid ? null : keep ? old.eur : round2(amount * rate(data.currency));
+  if (old) Object.assign(old, data);
+  else state.payouts.push({ id: uid(), ...data });
+  payoutDlg.close();
+  save();
+});
+
 /* ---------- Rekeningen ---------- */
 
 /**
@@ -1769,7 +1944,7 @@ $('#import-file').addEventListener('change', async e => {
 });
 
 $('#btn-reset').addEventListener('click', () => {
-  if (!confirm('Alle zelf toegevoegde rekeningen en de geschiedenis wissen? Koppelingen blijven bestaan.')) return;
+  if (!confirm('Alle zelf toegevoegde rekeningen, spaardoelen, payouts en de geschiedenis wissen? Koppelingen blijven bestaan.')) return;
   state = emptyState();
   save();
   navigate('overzicht');
@@ -1836,6 +2011,12 @@ function loadDemo() {
   state.goals = [
     { id: uid(), name: 'Buffer', target: 15000, deadline: todayISO(nextYear).slice(0, 7), accountIds: [zicht.id, spaar.id] },
     { id: uid(), name: '€ 50.000 vermogen', target: 50000, deadline: '', accountIds: [] },
+  ];
+  const day = daysAgo => todayISO(new Date(Date.now() - daysAgo * 864e5));
+  state.payouts = [
+    { id: uid(), firm: 'FTMO', account: '100k #1', amount: 1840, currency: 'USD', status: 'pending', requested: day(3), paid: '', eur: null },
+    { id: uid(), firm: 'FundedNext', account: '50k', amount: 620, currency: 'USD', status: 'pending', requested: day(1), paid: '', eur: null },
+    { id: uid(), firm: 'FTMO', account: '100k #1', amount: 2310, currency: 'USD', status: 'paid', requested: day(38), paid: day(35), eur: round2(2310 * rate('USD')) },
   ];
   save();
 }

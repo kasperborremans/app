@@ -716,3 +716,9 @@ a.btn { text-decoration: none; }
   .month-stat { padding: 10px; }
   .month-stat .val { font-size: 15px; }
 }
+
+/* ---------- Payouts ---------- */
+
+.tx-ico.wait { color: var(--text-2); background: var(--surface-2); font-size: 15px; }
+.payout-list { margin-top: 12px; }
+.payout-done { margin-top: 6px; }

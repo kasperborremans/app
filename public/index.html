@@ -152,6 +152,14 @@
 
             <section class="card">
               <div class="card-head">
+                <h2>Payouts funded accounts</h2>
+                <button class="btn small" id="btn-add-payout">+ Payout</button>
+              </div>
+              <div id="payouts"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-head">
                 <h2>Laatste transacties</h2>
                 <a class="btn small" href="#/rekeningen">Per rekening ›</a>
               </div>
@@ -298,7 +306,7 @@
             <div class="setting">
               <div>
                 <strong>Alles wissen</strong>
-                <p class="hint">Wist alle zelf toegevoegde rekeningen en de geschiedenis. Koppelingen blijven bestaan.</p>
+                <p class="hint">Wist alle zelf toegevoegde rekeningen, spaardoelen, payouts en de geschiedenis. Koppelingen blijven bestaan.</p>
               </div>
               <button type="button" class="btn danger" id="btn-reset">Alles wissen</button>
             </div>
@@ -428,6 +436,46 @@
         <button type="button" class="btn danger" id="btn-goal-delete">Verwijderen</button>
         <span class="spacer"></span>
         <button type="button" class="btn" id="btn-goal-cancel">Annuleren</button>
+        <button type="submit" class="btn primary">Opslaan</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Payout van een funded account -->
+  <dialog id="payout-dialog">
+    <form id="payout-form" method="dialog">
+      <h2 id="payout-dialog-title">Payout</h2>
+      <div class="form-grid">
+        <label>Prop firm
+          <input name="firm" required placeholder="bv. FTMO" list="payout-firms" autocomplete="off">
+          <datalist id="payout-firms"></datalist>
+        </label>
+        <label>Account (optioneel)
+          <input name="account" placeholder="bv. 100k #1" autocomplete="off">
+        </label>
+        <label>Jouw deel (na profit split)
+          <input name="amount" type="number" min="0.01" step="any" inputmode="decimal" required>
+        </label>
+        <label>Munt
+          <select name="currency"></select>
+        </label>
+        <label>Status
+          <select name="status">
+            <option value="pending">Wachtend</option>
+            <option value="paid">Ontvangen</option>
+          </select>
+        </label>
+        <label>Aangevraagd op
+          <input name="requested" type="date" required>
+        </label>
+        <label id="payout-paid-label">Ontvangen op
+          <input name="paid" type="date">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn danger" id="btn-payout-delete">Verwijderen</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="btn-payout-cancel">Annuleren</button>
         <button type="submit" class="btn primary">Opslaan</button>
       </div>
     </form>
